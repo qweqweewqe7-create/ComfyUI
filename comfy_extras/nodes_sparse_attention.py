@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import re
 import weakref
 
@@ -15,6 +16,7 @@ import torch
 
 import comfy.model_management
 import comfy.model_prefetch
+import comfy.ops
 import comfy.patcher_extension
 from comfy.ldm.minimax.model import MiniMaxH3Model
 from comfy.ldm.pan2.model import PAN2
@@ -23,6 +25,8 @@ from comfy_api.latest import ComfyExtension, io
 HEAD_DIM = 128
 BLOCK_SIZE = 64
 PRODUCER_CHUNK = 4096
+H3_ADAPTIVE_QKV = os.getenv("COMFY_H3_ADAPTIVE_QKV", "1") != "0"
+H3_BOOTSTRAP_CACHE_QKV = os.getenv("COMFY_H3_BOOTSTRAP_CACHE_QKV", "1") != "0"
 VSA_CUBE = (4, 4, 4)
 PLAN_CACHE = 4
 EXACT_KINDS = ("text", "audio", "cond_audio", "ref_audio")   # the H3 rows sink_conditioning=text_and_audio keeps exact
@@ -345,20 +349,67 @@ def h3_sparse_attention(attn, x, rope_freqs, transformer_options, patch: SparseA
             extra = {"key_order_from": sink[1] * BLOCK_SIZE}
 
     def chunks():
-        for i in range(0, n, PRODUCER_CHUNK):
-            if plan is None:
-                yield attn.qkv_proj(x[i:i + PRODUCER_CHUNK])
-                continue
-            if not patch.vsa:
-                yield attn.qkv_proj(x[plan["rows"][i // PRODUCER_CHUNK]])
-                continue
-            idx = plan["src"][i:i + PRODUCER_CHUNK]
-            xc = x[idx.clamp_min(0)] * (idx >= 0).unsqueeze(1).to(x.dtype)   # pad rows zero
-            if gate is not None:
-                extra["coarse_gate"].view(n, heads * head_dim)[i:i + xc.shape[0]] = gate(xc)
-            yield attn.qkv_proj(xc)
+        # Adaptive QKV lifetime:
+        # - Preserve the exact stock qkv_proj path while VBAR is healthy.
+        # - If a completed stock chunk falls back to signature=None, keep one
+        #   cast context for the REMAINING chunks of this producer invocation.
+        held_ctx = None
+        held_weight = held_bias = None
+        latch_next = False
 
-    out = patch.sol_attn_chunked(key, chunks, n, heads, freqs, (qw, kw), sink_blocks=list(sink), sink_q=list(sink_q),
+        try:
+            for i in range(0, n, PRODUCER_CHUNK):
+                if plan is None:
+                    xc = x[i:i + PRODUCER_CHUNK]
+                elif not patch.vsa:   # text_and_audio sink plan: exact rows first (slice or gather)
+                    xc = x[plan["rows"][i // PRODUCER_CHUNK]]
+                else:
+                    idx = plan["src"][i:i + PRODUCER_CHUNK]
+                    xc = x[idx.clamp_min(0)] * (idx >= 0).unsqueeze(1).to(x.dtype)   # pad rows zero
+                    if gate is not None:
+                        extra["coarse_gate"].view(n, heads * head_dim)[i:i + xc.shape[0]] = gate(xc)
+
+                if H3_ADAPTIVE_QKV and held_ctx is None and latch_next:
+                    held_ctx = comfy.ops.CastBiasWeightContext(
+                        attn.qkv_proj,
+                        xc,
+                        offloadable=True,
+                        compute_dtype=xc.dtype,
+                        want_requant=True,
+                    )
+                    held_weight, held_bias = held_ctx.__enter__()
+
+                if held_ctx is not None:
+                    # Preserve Linear.forward's interrupt check while avoiding
+                    # another per-chunk CastBiasWeightContext.
+                    comfy.ops.run_every_op()
+                    y = torch.nn.functional.linear(xc, held_weight, held_bias)
+                else:
+                    # Exact stock fast path.
+                    y = attn.qkv_proj(xc)
+
+                    # resolve_cast_module_with_vbar stores the actual result in
+                    # _v_signature. None here means vbar_fault() could not give
+                    # this layer a VBAR mapping and a temporary cast buffer was
+                    # used. Latch beginning with the next chunk.
+                    if H3_ADAPTIVE_QKV:
+                        latch_next = (
+                            hasattr(attn.qkv_proj, "_v")
+                            and attn.qkv_proj.weight.device != xc.device
+                            and getattr(attn.qkv_proj, "_v_signature", None) is None
+                        )
+
+                yield y
+        finally:
+            if held_ctx is not None:
+                held_ctx.__exit__(None, None, None)
+
+    # The first call for this key measures K means / V scales; bootstrap-cache its qkv chunks.
+    first = patch.pooled.get(key) is None
+    _cache_bootstrap_qkv = first and H3_BOOTSTRAP_CACHE_QKV
+    _qkv_source = chunks() if _cache_bootstrap_qkv else chunks
+
+    out = patch.sol_attn_chunked(key, _qkv_source, n, heads, freqs, (qw, kw), sink_blocks=list(sink), sink_q=list(sink_q),
                                  rope_eps=attn.q_norm.eps, **extra)
     mode = f"VSA tiles ({n} padded rows, {sink[1]} prefix tiles)" if patch.vsa else f"sinks {sink}/{sink_q}"
     if plan is not None and not patch.vsa:
