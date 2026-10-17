@@ -590,6 +590,12 @@ else:
     #TODO: other GPUs ?
     SDP_BATCH_LIMIT = 2**31
 
+
+def _needs_attention_grad(q, k, v):
+    # flash, sage and comfy kitchen int8 kernels have no backward; training uses SDPA.
+    return torch.is_grad_enabled() and (q.requires_grad or k.requires_grad or v.requires_grad)
+
+
 @wrap_attn
 def attention_pytorch(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
     if skip_reshape:
@@ -652,7 +658,7 @@ def _comfy_kitchen_int8_inputs(q, k, v, heads, mask, skip_reshape, enable_gqa):
 
 @wrap_attn
 def attention_comfy_kitchen_int8(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-    if kwargs.get("low_precision_attention", True) is False and q.dtype == torch.float32:
+    if (kwargs.get("low_precision_attention", True) is False and q.dtype == torch.float32) or _needs_attention_grad(q, k, v):
         return attention_pytorch(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
     q, k, v, mask, b, dim_head = _comfy_kitchen_int8_inputs(
         q, k, v, heads, mask, skip_reshape, kwargs.get("enable_gqa", False)
@@ -673,20 +679,24 @@ def _attention_comfy_kitchen_int8_containers(q, k, v, heads, mask=None, attn_pre
     q = q.take()
     k = k.take()
     v = v.take()
-    if kwargs.get("low_precision_attention", True) is False and q.dtype == torch.float32:
+    if (kwargs.get("low_precision_attention", True) is False and q.dtype == torch.float32) or _needs_attention_grad(q, k, v):
         return attention_pytorch(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
     q, k, v, mask, b, dim_head = _comfy_kitchen_int8_inputs(
         q, k, v, heads, mask, skip_reshape, kwargs.get("enable_gqa", False)
     )
-    quantized = comfy_kitchen.prequantize_int8_attention(
-        q,
-        k,
-        v,
-        scale=kwargs.get("scale", None),
-        attn_mask=mask,
-    )
-    del q, k, v
-    out = comfy_kitchen.int8_attention_from_prequantized(quantized)
+    if torch.compiler.is_compiling():
+        # prequantize calls the raw kernels, which dynamo cannot trace; int8_attention is a custom op.
+        out = comfy_kitchen.int8_attention(q, k, v, scale=kwargs.get("scale", None), attn_mask=mask)
+    else:
+        quantized = comfy_kitchen.prequantize_int8_attention(
+            q,
+            k,
+            v,
+            scale=kwargs.get("scale", None),
+            attn_mask=mask,
+        )
+        del q, k, v
+        out = comfy_kitchen.int8_attention_from_prequantized(quantized)
     if not skip_output_reshape:
         out = out.transpose(1, 2).reshape(b, -1, heads * dim_head)
     return out
@@ -714,7 +724,7 @@ def attention_comfy_kitchen_sol(q, k, v, heads, mask=None, attn_precision=None, 
 
 @wrap_attn
 def attention_sage(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
-    if kwargs.get("low_precision_attention", True) is False or (mask is not None and not SAGE_ATTENTION_SUPPORTS_MASK):
+    if kwargs.get("low_precision_attention", True) is False or (mask is not None and not SAGE_ATTENTION_SUPPORTS_MASK) or _needs_attention_grad(q, k, v):
         return attention_pytorch(q, k, v, heads, mask=mask, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
 
     exception_fallback = False
@@ -878,6 +888,8 @@ except AttributeError as error:
 
 @wrap_attn
 def attention_flash(q, k, v, heads, mask=None, attn_precision=None, skip_reshape=False, skip_output_reshape=False, **kwargs):
+    if _needs_attention_grad(q, k, v):
+        return attention_pytorch(q, k, v, heads, mask=mask, attn_precision=attn_precision, skip_reshape=skip_reshape, skip_output_reshape=skip_output_reshape, **kwargs)
     if skip_reshape:
         b, _, _, dim_head = q.shape
     else:
