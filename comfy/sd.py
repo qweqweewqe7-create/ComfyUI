@@ -1,5 +1,6 @@
 import json
 import torch
+from contextlib import nullcontext
 from enum import Enum
 import logging
 
@@ -533,6 +534,7 @@ class VAE:
         self.process_output = lambda image: image.add_(1.0).div_(2.0).clamp_(0.0, 1.0)
         self.working_dtypes = [torch.bfloat16, torch.float32]
         self.disable_offload = False
+        self.miopen_decode = False
         self.not_video = False
         self.size = None
 
@@ -700,6 +702,10 @@ class VAE:
                         self.upscale_ratio = 4
 
                     self.latent_channels = ddconfig['z_channels'] = sd["decoder.conv_in.weight"].shape[1]
+                    if model_management.is_amd() and not torch.backends.cudnn.enabled:
+                        # MIOpen convs decode about 2x faster than the im2col fallback, whose column buffers are what the AMD ratio pays for.
+                        self.miopen_decode = True
+                        self.memory_used_decode = lambda shape, dtype: (2178 * shape[2] * shape[3] * 64) * model_management.dtype_size(dtype)
                     if 'decoder.post_quant_conv.weight' in sd:
                         sd = comfy.utils.state_dict_prefix_replace(sd, {"decoder.post_quant_conv.": "post_quant_conv.", "encoder.quant_conv.": "quant_conv."})
 
@@ -1405,7 +1411,8 @@ class VAE:
                     if preallocated:
                         self.first_stage_model.decode(samples, output_buffer=pixel_samples[x:x+batch_number], **vae_options)
                     else:
-                        out = self.first_stage_model.decode(samples, **vae_options).to(device=self.output_device, dtype=self.vae_output_dtype(), copy=True)
+                        with model_management.miopen_enabled() if self.miopen_decode else nullcontext():
+                            out = self.first_stage_model.decode(samples, **vae_options).to(device=self.output_device, dtype=self.vae_output_dtype(), copy=True)
                         if pixel_samples is None:
                             with comfy.model_prefetch.pause_malloc_graph():
                                 pixel_samples = torch.empty((samples_in.shape[0],) + tuple(out.shape[1:]), device=self.output_device, dtype=self.vae_output_dtype())
