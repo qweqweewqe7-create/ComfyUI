@@ -271,6 +271,15 @@ def resolve_gpu_device_option(option: str):
     return None
 
 @contextmanager
+def miopen_enabled():
+    prev = torch.backends.cudnn.enabled
+    torch.backends.cudnn.enabled = True
+    try:
+        yield
+    finally:
+        torch.backends.cudnn.enabled = prev
+
+@contextmanager
 def cuda_device_context(device):
     """Context manager that sets torch.cuda.current_device to match *device*.
 
