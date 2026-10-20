@@ -1385,6 +1385,9 @@ class VAE:
         with model_management.cuda_device_context(self.device):
             try:
                 memory_used = self.memory_used_decode(samples_in.shape, self.vae_dtype)
+                if comfy.memory_management.aimdo_enabled:
+                    # Dynamic models are not evicted for the decode's activations, which then spill out of VRAM (4x slower on ROCm Windows).
+                    model_management.free_memory(memory_used + model_management.minimum_inference_memory(), self.device, for_dynamic=False)
                 with comfy.model_prefetch.pause_malloc_graph():
                     model_management.load_models_gpu([self.patcher], memory_required=memory_used, force_full_load=self.disable_offload)
                 free_memory = self.patcher.get_free_memory(self.device)
