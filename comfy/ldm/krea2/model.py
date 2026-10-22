@@ -14,6 +14,7 @@ from einops import rearrange
 
 import comfy.model_management
 import comfy.patcher_extension
+import comfy.quant_ops
 import comfy.ldm.common_dit
 import comfy.utils
 from comfy.ldm.flux.layers import EmbedND, timestep_embedding
@@ -35,6 +36,14 @@ class RMSNorm(nn.Module):
         return F.rms_norm(x.float(), (x.shape[-1],), weight=weight, eps=self.eps).to(dtype)
 
 
+def modulated_rms_norm(x, norm, scale, shift):
+    if comfy.model_management.in_training:
+        return (1 + scale) * norm(x) + shift
+    # the (1 + norm.scale) weight is folded into the scale of the fused rmsnorm(x) * (1 + scale) + shift
+    weight = comfy.model_management.cast_to(norm.scale, dtype=torch.float32, device=x.device) + 1.0
+    return comfy.quant_ops.ck.rms_adaln(x, (weight * (1 + scale.float()) - 1).to(x.dtype), shift, norm.eps)
+
+
 class QKNorm(nn.Module):
     def __init__(self, dim: int, device=None, dtype=None, operations=None):
         super().__init__()
@@ -43,6 +52,11 @@ class QKNorm(nn.Module):
 
     def forward(self, q, k):
         return self.qnorm(q), self.knorm(k)
+
+    def rope(self, q, k, freqs):
+        q_weight = comfy.model_management.cast_to(self.qnorm.scale, dtype=torch.float32, device=q.device) + 1.0
+        k_weight = comfy.model_management.cast_to(self.knorm.scale, dtype=torch.float32, device=k.device) + 1.0
+        return comfy.quant_ops.ck.rms_rope(q, k, freqs, q_weight, k_weight, self.qnorm.eps)
 
 
 class SwiGLU(nn.Module):
@@ -81,16 +95,20 @@ class Attention(nn.Module):
         q = rearrange(q, "B L (H D) -> B H L D", H=self.heads)
         k = rearrange(k, "B L (H D) -> B H L D", H=self.kvheads)
         v = rearrange(v, "B L (H D) -> B H L D", H=self.kvheads)
-        q, k = self.qknorm(q, k)
+        attn1_patch = "block_index" in transformer_options and "attn1_patch" in transformer_patches
+        if freqs is not None and not attn1_patch and not comfy.model_management.in_training:
+            q, k = self.qknorm.rope(q, k, freqs)
+        else:
+            q, k = self.qknorm(q, k)
 
-        if "block_index" in transformer_options and "attn1_patch" in transformer_patches:
-            for p in transformer_patches["attn1_patch"]:
-                out = p(q, k, v, pe=freqs, attn_mask=mask, extra_options=extra_options)
-                q, k, v = out.get("q", q), out.get("k", k), out.get("v", v)
-                freqs, mask = out.get("pe", freqs), out.get("attn_mask", mask)
+            if attn1_patch:
+                for p in transformer_patches["attn1_patch"]:
+                    out = p(q, k, v, pe=freqs, attn_mask=mask, extra_options=extra_options)
+                    q, k, v = out.get("q", q), out.get("k", k), out.get("v", v)
+                    freqs, mask = out.get("pe", freqs), out.get("attn_mask", mask)
 
-        if freqs is not None:
-            q, k = apply_rope(q, k, freqs)
+            if freqs is not None:
+                q, k = apply_rope(q, k, freqs)
         if self.kvheads != self.heads:
             rep = self.heads // self.kvheads
             k = k.repeat_interleave(rep, dim=1)
@@ -213,8 +231,8 @@ class SingleStreamBlock(nn.Module):
             del mlp
             return x
 
-        x = x + pregate * self.attn((1 + prescale) * self.prenorm(x) + preshift, freqs, mask, transformer_options=transformer_options)
-        x = x + postgate * self.mlp((1 + postscale) * self.postnorm(x) + postshift)
+        x = torch.addcmul(x, self.attn(modulated_rms_norm(x, self.prenorm, prescale, preshift), freqs, mask, transformer_options=transformer_options), pregate)
+        x = torch.addcmul(x, self.mlp(modulated_rms_norm(x, self.postnorm, postscale, postshift)), postgate)
         return x
 
 
@@ -227,8 +245,7 @@ class LastLayer(nn.Module):
 
     def forward(self, x, tvec):
         scale, shift = self.modulation(tvec)
-        x = (1 + scale) * self.norm(x) + shift
-        return self.linear(x)
+        return self.linear(modulated_rms_norm(x, self.norm, scale, shift))
 
 
 class SingleStreamDiT(nn.Module):
