@@ -436,6 +436,10 @@ class ModelPatcher:
         if self.is_dynamic() and disable_dynamic or force_deepcopy:
             if self.is_dynamic() and disable_dynamic:
                 class_ = ModelPatcher
+                # The non-dynamic copy is what gets sampled. Dynamic weights an earlier run left in VRAM
+                # (a LoRA preview on the same loader output) are only evicted on demand, and would push
+                # the copy out to RAM before every VAE decode.
+                comfy.model_management.unload_model_and_clones(self, unload_additional_models=False)
             if model_override is None:
                 if self.cached_patcher_init is None:
                     raise RuntimeError("Cannot create non-dynamic delegate: cached_patcher_init is not initialized.")
