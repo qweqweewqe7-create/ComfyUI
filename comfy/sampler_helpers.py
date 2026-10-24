@@ -4,6 +4,7 @@ import uuid
 import math
 import collections
 import comfy.model_management
+import comfy.memory_management
 import comfy.conds
 import comfy.model_patcher
 import comfy.utils
@@ -198,6 +199,17 @@ def _prepare_sampling(model: ModelPatcher, noise_shape, conds, model_options=Non
         memory_required, minimum_memory_required = estimate_memory(model, noise_shape, conds)
         memory_required += inference_memory
         minimum_memory_required += inference_memory
+        if comfy.memory_management.aimdo_enabled:
+            # Dynamic models are never evicted for each other, so a text encoder left in VRAM pushes this
+            # model's weights out to be streamed every step (3x slower behind a chipset PCIe link). When the
+            # sampled models don't fit, evict the others fully: a partly evicted text encoder keeps most of its
+            # VRAM, and memory that grows during sampling (Spectrum's feature history) is not in the estimate
+            # and spills out of the WDDM budget (9060 XT MOSS 191 s -> 39 s).
+            sampled = [model] + models
+            to_load = sum(m.model_size() - m.loaded_size() for m in sampled)
+            if comfy.model_management.get_free_memory(model.load_device) < memory_required + comfy.model_management.extra_reserved_memory() + to_load:
+                keep = [m for m in comfy.model_management.current_loaded_models if m.model is not None and any(m.model.is_clone(s) for s in sampled)]
+                comfy.model_management.free_memory(1e30, model.load_device, keep_loaded=keep, for_dynamic=False)
     comfy.model_management.load_models_gpu([model] + models, memory_required=memory_required, minimum_memory_required=minimum_memory_required, force_full_load=force_full_load)
     real_model: BaseModel = model.model
 
