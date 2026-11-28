@@ -41,7 +41,7 @@ def modulated_rms_norm(x, norm, scale, shift):
         return (1 + scale) * norm(x) + shift
     # the (1 + norm.scale) weight is folded into the scale of the fused rmsnorm(x) * (1 + scale) + shift
     weight = comfy.model_management.cast_to(norm.scale, dtype=torch.float32, device=x.device) + 1.0
-    return comfy.quant_ops.ck.rms_adaln(x, (weight * (1 + scale.float()) - 1).to(x.dtype), shift, norm.eps)
+    return comfy.quant_ops.ck.rms_adaln(x, weight * (1 + scale.float()) - 1, shift, norm.eps)
 
 
 class QKNorm(nn.Module):
@@ -109,13 +109,10 @@ class Attention(nn.Module):
 
             if freqs is not None:
                 q, k = apply_rope(q, k, freqs)
-        if self.kvheads != self.heads:
-            rep = self.heads // self.kvheads
-            k = k.repeat_interleave(rep, dim=1)
-            v = v.repeat_interleave(rep, dim=1)
+        gqa_kwargs = {"enable_gqa": True} if self.kvheads != self.heads else {}
         q, k, v = AttentionTensorContainer(q), AttentionTensorContainer(k), AttentionTensorContainer(v)
         out = optimized_attention_masked(q, k, v, self.heads, mask=mask, skip_reshape=True,
-                                         preferred_attention=self.comfy_attention, transformer_options=transformer_options)
+                                         preferred_attention=self.comfy_attention, transformer_options=transformer_options, **gqa_kwargs)
 
         if "block_index" in transformer_options and "attn1_output_patch" in transformer_patches:
             for p in transformer_patches["attn1_output_patch"]:
