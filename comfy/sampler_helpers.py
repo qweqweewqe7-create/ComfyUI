@@ -205,8 +205,14 @@ def _prepare_sampling(model: ModelPatcher, noise_shape, conds, model_options=Non
             # sampled models don't fit, evict the others fully: a partly evicted text encoder keeps most of its
             # VRAM, and memory that grows during sampling (Spectrum's feature history) is not in the estimate
             # and spills out of the WDDM budget (9060 XT MOSS 191 s -> 39 s).
-            sampled = [model] + models
-            to_load = sum(m.model_size() - m.loaded_size() for m in sampled)
+            sampled = list(dict.fromkeys(
+                m for root in ([model] + models)
+                for m in ([root] + list(root.model_patches_models()))
+            ))
+            to_load = sum(
+                max(0, m.model_size() - m.loaded_size()) if m.current_loaded_device() == model.load_device else m.model_size()
+                for m in sampled if m.load_device == model.load_device
+            )
             if comfy.model_management.get_free_memory(model.load_device) < memory_required + comfy.model_management.extra_reserved_memory() + to_load:
                 keep = [m for m in comfy.model_management.current_loaded_models if m.model is not None and any(m.model.is_clone(s) for s in sampled)]
                 comfy.model_management.free_memory(1e30, model.load_device, keep_loaded=keep, for_dynamic=False)
