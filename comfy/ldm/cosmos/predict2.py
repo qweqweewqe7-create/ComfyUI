@@ -14,6 +14,7 @@ from torchvision import transforms
 import comfy.patcher_extension
 from comfy.ldm.modules.attention import AttentionTensorContainer, ComfyAttention, optimized_attention
 import comfy.ldm.common_dit
+import comfy.model_management
 import comfy.ops
 import comfy.quant_ops
 
@@ -189,7 +190,17 @@ class Attention(nn.Module):
             if self.is_selfattn and rope_emb is not None:  # only apply to self-attention!
                 q_scale, _, q_offload_stream = comfy.ops.cast_bias_weight(self.q_norm, q, offloadable=True)
                 k_scale, _, k_offload_stream = comfy.ops.cast_bias_weight(self.k_norm, k, offloadable=True)
-                q, k = comfy.quant_ops.ck.rms_rope_split_half(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
+                if (
+                    comfy.model_management.in_training
+                    or torch.is_grad_enabled()
+                    or q.requires_grad
+                    or k.requires_grad
+                    or q_scale.requires_grad
+                    or k_scale.requires_grad
+                ):
+                    q, k = comfy.quant_ops.ck.rms_rope_split_half(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
+                else:
+                    comfy.quant_ops.ck.rms_rope_split_half_(q, k, rope_emb, q_scale, k_scale, self.q_norm.eps)
                 comfy.ops.uncast_bias_weight(self.q_norm, q_scale, None, q_offload_stream)
                 comfy.ops.uncast_bias_weight(self.k_norm, k_scale, None, k_offload_stream)
             else:
@@ -399,6 +410,13 @@ class FinalLayer(nn.Module):
             _scale_B_T_1_1_D: torch.Tensor,
             _shift_B_T_1_1_D: torch.Tensor,
         ) -> torch.Tensor:
+            if (
+                not comfy.model_management.in_training
+                and _x_B_T_H_W_D.is_cuda
+                and _x_B_T_H_W_D.dtype == _scale_B_T_1_1_D.dtype
+                and _x_B_T_H_W_D.dtype in (torch.bfloat16, torch.float16)
+            ):
+                return comfy.quant_ops.ck.adaln(_x_B_T_H_W_D, _scale_B_T_1_1_D, _shift_B_T_1_1_D, _norm_layer.eps)
             return _norm_layer(_x_B_T_H_W_D) * (1 + _scale_B_T_1_1_D) + _shift_B_T_1_1_D
 
         x_B_T_H_W_D = _fn(x_B_T_H_W_D, self.layer_norm, scale_B_T_1_1_D, shift_B_T_1_1_D)
@@ -524,6 +542,13 @@ class Block(nn.Module):
         B, T, H, W, D = x_B_T_H_W_D.shape
 
         def _fn(_x_B_T_H_W_D, _norm_layer, _scale_B_T_1_1_D, _shift_B_T_1_1_D):
+            if (
+                not comfy.model_management.in_training
+                and _x_B_T_H_W_D.is_cuda
+                and _x_B_T_H_W_D.dtype == compute_dtype
+                and _x_B_T_H_W_D.dtype in (torch.bfloat16, torch.float16)
+            ):
+                return comfy.quant_ops.ck.adaln(_x_B_T_H_W_D, _scale_B_T_1_1_D, _shift_B_T_1_1_D, _norm_layer.eps)
             return _norm_layer(_x_B_T_H_W_D) * (1 + _scale_B_T_1_1_D) + _shift_B_T_1_1_D
 
         normalized_x_B_T_H_W_D = _fn(
