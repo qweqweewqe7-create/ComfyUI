@@ -263,6 +263,38 @@ def _mod_scale_shift(h, shift, scale, segments):
     return h
 
 
+def _mod_rms_norm(x, norm, shift, scale, segments):
+    # Fuse RMSNorm(x, norm.weight) * (1 + scale[row]) + shift[row] per contiguous modality segment.
+    if (
+        not comfy.model_management.in_training
+        and x.is_cuda
+        and norm.weight is not None
+        and x.dtype in (torch.bfloat16, torch.float16)
+        and all(isinstance(row, int) for _, _, row in segments)
+    ):
+        weight, _, offload_stream = comfy.ops.cast_bias_weight(norm, x, offloadable=True)
+        try:
+            w_f32 = weight.float()
+            eps = norm.eps if norm.eps is not None else torch.finfo(x.dtype).eps
+            if len(segments) == 1 and segments[0][0] == 0 and segments[0][1] == x.shape[0]:
+                _, _, row = segments[0]
+                return comfy.quant_ops.ck.rms_adaln(x, w_f32 * (1.0 + scale[row].float()) - 1.0, shift[row], eps)
+            h = torch.empty_like(x)
+            rms_adaln_into = getattr(comfy.quant_ops.ck, "rms_adaln_into", None)
+            for a, b, row in segments:
+                if b <= a:
+                    continue
+                folded_scale = w_f32 * (1.0 + scale[row].float()) - 1.0
+                if rms_adaln_into is not None:
+                    rms_adaln_into(x[a:b], folded_scale, shift[row], h[a:b], eps)
+                else:
+                    h[a:b] = comfy.quant_ops.ck.rms_adaln(x[a:b], folded_scale, shift[row], eps)
+            return h
+        finally:
+            comfy.ops.uncast_bias_weight(norm, weight, None, offload_stream)
+    return _mod_scale_shift(norm(x), shift, scale, segments)
+
+
 def _mod_gate(x, gate, other, segments):
     # other is the fresh attn/mlp output: accumulate the gated residual into the stream in place, one fused kernel per segment
     for a, b, row in segments:
@@ -315,9 +347,9 @@ class DiTBlock(nn.Module):
     def forward(self, x, t_emb, mod_segments, rope_freqs, transformer_options={}, attention=None):
         attention = self.attn if attention is None else attention
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.adaln_proj(t_emb)
-        h = _mod_scale_shift(self.norm1(x), shift_msa, scale_msa, mod_segments)
+        h = _mod_rms_norm(x, self.norm1, shift_msa, scale_msa, mod_segments)
         x = _mod_gate(x, gate_msa, attention(h, rope_freqs=rope_freqs, transformer_options=transformer_options), mod_segments)
-        h = _mod_scale_shift(self.norm2(x), shift_mlp, scale_mlp, mod_segments)
+        h = _mod_rms_norm(x, self.norm2, shift_mlp, scale_mlp, mod_segments)
         return _mod_gate(x, gate_mlp, self.mlp(h), mod_segments)
 
 
