@@ -334,7 +334,8 @@ class Attention(nn.Module):
                     else comfy.quant_ops.ck.rms_rope_split_half_)
         # the eager fallback does no device alignment, so a CPU-resident (offloaded)
         # buffer must be moved to the input's device before the fused call
-        return rms_rope(query, key, rotary_pos_emb, self.qk_norm_scale.to(query.device),
+        scale = self.qk_norm_scale if self.qk_norm_scale.device == query.device else self.qk_norm_scale.to(query.device)
+        return rms_rope(query, key, rotary_pos_emb, scale,
                         epsilon=self.norm_q.eps, rot_dim=rotary_pos_emb.shape[-3] * 2)
 
     def attention(self, query, key, value):
@@ -524,7 +525,8 @@ class NonCausalViT3DDecoder(nn.Module):
         geo = self._build_geometry(T, H, W)
         rows, slot_rows = geo["rows"], geo["slot_rows"]
         gslot = geo["gslot"].to(dev)
-        shifts = [(sh["ids"].to(dev), [[(qi.to(dev), ki.to(dev)) for qi, ki in wins] for wins in sh["windows_at"]],
+        shifts = [(self.pos_embed(sh["ids"][None].to(dev, dtype=z.dtype)),
+                   [[(qi.to(dev), ki.to(dev)) for qi, ki in wins] for wins in sh["windows_at"]],
                    sh["blocks_at"]) for sh in geo["shifts"]]
         x = torch.empty(rows[-1][1], D, dtype=z.dtype, device=dev)
         x[geo["tok"].to(dev)] = self.x_embedder(z[0].permute(1, 2, 3, 0).reshape(-1, C))
@@ -532,13 +534,13 @@ class NonCausalViT3DDecoder(nn.Module):
         q, k, v = (torch.empty(R * slot_rows, heads, dh, dtype=z.dtype, device=dev) for _ in range(3))
         attn_out = torch.empty(R * slot_rows, D, dtype=z.dtype, device=dev)
         for li, blk in enumerate(self.blocks):
-            attn, (ids, windows_at, blocks_at) = blk.attn, shifts[li % 2]
+            attn, (pos_emb, windows_at, blocks_at) = blk.attn, shifts[li % 2]
             for b, (r0, r1) in enumerate(rows):
                 s0 = (b % R) * slot_rows
                 s1 = s0 + r1 - r0
                 qkv = comfy.ops.linear_input_act(attn.to_qkv, x[r0:r1], "rms_norm", act_weight=blk.norm1)
                 qq, kk, vv = qkv.view(1, r1 - r0, heads, 3 * dh).chunk(3, -1)
-                qq, kk = attn.rms_rope(qq, kk, self.pos_embed(ids[None, r0:r1].to(z.dtype)))
+                qq, kk = attn.rms_rope(qq, kk, pos_emb[:, r0:r1])
                 q[s0:s1], k[s0:s1], v[s0:s1] = qq[0], kk[0], vv[0]
                 for qi, ki in windows_at[b]:
                     attn_out[qi] = attn.attention(*(t.transpose(1, 2) for t in (q[qi], k[ki], v[ki])))
