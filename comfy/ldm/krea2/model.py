@@ -56,7 +56,16 @@ class QKNorm(nn.Module):
     def rope(self, q, k, freqs):
         q_weight = comfy.model_management.cast_to(self.qnorm.scale, dtype=torch.float32, device=q.device) + 1.0
         k_weight = comfy.model_management.cast_to(self.knorm.scale, dtype=torch.float32, device=k.device) + 1.0
-        return comfy.quant_ops.ck.rms_rope(q, k, freqs, q_weight, k_weight, self.qnorm.eps)
+        if (
+            comfy.model_management.in_training
+            or torch.is_grad_enabled()
+            or q.requires_grad
+            or k.requires_grad
+            or q_weight.requires_grad
+            or k_weight.requires_grad
+        ):
+            return comfy.quant_ops.ck.rms_rope(q, k, freqs, q_weight, k_weight, self.qnorm.eps)
+        return comfy.quant_ops.ck.rms_rope_(q, k, freqs, q_weight, k_weight, self.qnorm.eps)
 
 
 class SwiGLU(nn.Module):
