@@ -15,6 +15,7 @@ from einops import rearrange
 
 import comfy.model_management
 import comfy.model_prefetch
+import comfy.ops
 import comfy.patcher_extension
 import comfy.quant_ops
 import comfy.ldm.common_dit
@@ -56,11 +57,12 @@ class QKNorm(nn.Module):
     def forward(self, q, k):
         return self.qnorm(q), self.knorm(k)
 
-    def rope(self, q, k, freqs):
+    def rope(self, q, k, freqs, inplace=True):
         q_weight = comfy.model_management.cast_to(self.qnorm.scale, dtype=torch.float32, device=q.device) + 1.0
         k_weight = comfy.model_management.cast_to(self.knorm.scale, dtype=torch.float32, device=k.device) + 1.0
         if (
-            comfy.model_management.in_training
+            not inplace
+            or comfy.model_management.in_training
             or torch.is_grad_enabled()
             or q.requires_grad
             or k.requires_grad
@@ -73,21 +75,29 @@ class QKNorm(nn.Module):
 
 class SwiGLU(nn.Module):
     def __init__(self, features: int, multiplier: int, bias: bool = False, multiple: int = 128,
-                 device=None, dtype=None, operations=None):
+                 device=None, dtype=None, operations=None, combine_projections=False):
         super().__init__()
         mlpdim = int(2 * features / 3) * multiplier
         mlpdim = multiple * ((mlpdim + multiple - 1) // multiple)
         self.gate = operations.Linear(features, mlpdim, bias=bias, device=device, dtype=dtype)
         self.up = operations.Linear(features, mlpdim, bias=bias, device=device, dtype=dtype)
         self.down = operations.Linear(mlpdim, features, bias=bias, device=device, dtype=dtype)
+        self.combined_gate_up = comfy.ops.CombinedLinear((self.gate, self.up)) if combine_projections else None
 
     def forward(self, x):
+        if self.combined_gate_up is not None and not comfy.model_management.in_training:
+            gate_up = self.combined_gate_up.forward(x)
+            if gate_up is not NotImplemented:
+                # silu(gate) * up stays in the model dtype: the fused "swiglu" input act keeps
+                # both in fp32 and changes the image.
+                gate, up = gate_up.chunk(2, dim=-1)
+                return self.down(F.silu(gate).mul_(up))
         return self.down(F.silu(self.gate(x)).mul_(self.up(x)))
 
 
 class Attention(nn.Module):
     def __init__(self, dim: int, heads: int, kvheads: Optional[int] = None, bias: bool = False,
-                 device=None, dtype=None, operations=None):
+                 device=None, dtype=None, operations=None, combine_projections=False):
         super().__init__()
         self.comfy_attention = ComfyAttention()
         self.heads = heads
@@ -97,19 +107,29 @@ class Attention(nn.Module):
         self.wk = operations.Linear(dim, self.headdim * self.kvheads, bias=bias, device=device, dtype=dtype)
         self.wv = operations.Linear(dim, self.headdim * self.kvheads, bias=bias, device=device, dtype=dtype)
         self.gate = operations.Linear(dim, dim, bias=bias, device=device, dtype=dtype)
+        self.combined_qkvg = comfy.ops.CombinedLinear((self.wq, self.wk, self.wv, self.gate)) if combine_projections else None
         self.qknorm = QKNorm(self.headdim, device=device, dtype=dtype, operations=operations)
         self.wo = operations.Linear(dim, dim, bias=bias, device=device, dtype=dtype)
 
     def forward(self, x, freqs=None, mask=None, transformer_options={}):
         transformer_patches = transformer_options.get("patches", {})
         extra_options = transformer_options.copy()
-        q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
+        qkvg = NotImplemented
+        if self.combined_qkvg is not None and not comfy.model_management.in_training:
+            qkvg = self.combined_qkvg.forward(x)
+        combined = qkvg is not NotImplemented
+        if combined:
+            q_size, kv_size = self.headdim * self.heads, self.headdim * self.kvheads
+            q, k, v, gate = qkvg.split((q_size, kv_size, kv_size, x.shape[-1]), dim=-1)
+        else:
+            q, k, v, gate = self.wq(x), self.wk(x), self.wv(x), self.gate(x)
         q = rearrange(q, "B L (H D) -> B H L D", H=self.heads)
         k = rearrange(k, "B L (H D) -> B H L D", H=self.kvheads)
         v = rearrange(v, "B L (H D) -> B H L D", H=self.kvheads)
         attn1_patch = "block_index" in transformer_options and "attn1_patch" in transformer_patches
         if freqs is not None and not attn1_patch and not comfy.model_management.in_training:
-            q, k = self.qknorm.rope(q, k, freqs)
+            # q and k interleave in one buffer when combined, which the in-place kernel rejects
+            q, k = self.qknorm.rope(q, k, freqs, inplace=not combined)
         else:
             q, k = self.qknorm(q, k)
 
@@ -199,8 +219,10 @@ class SingleStreamBlock(nn.Module):
         self.mod = DoubleSharedModulation(features, device=device, dtype=dtype, operations=operations)
         self.prenorm = RMSNorm(features, device=device, dtype=dtype, operations=operations)
         self.postnorm = RMSNorm(features, device=device, dtype=dtype, operations=operations)
-        self.attn = Attention(features, heads, kvheads=kvheads, bias=bias, device=device, dtype=dtype, operations=operations)
-        self.mlp = SwiGLU(features, multiplier, bias, device=device, dtype=dtype, operations=operations)
+        self.attn = Attention(features, heads, kvheads=kvheads, bias=bias, device=device, dtype=dtype, operations=operations,
+                              combine_projections=True)
+        self.mlp = SwiGLU(features, multiplier, bias, device=device, dtype=dtype, operations=operations,
+                          combine_projections=True)
 
     def forward(self, x, vec, freqs, mask=None, timestep_zero_index=None, transformer_options={}):
         prescale, preshift, pregate, postscale, postshift, postgate = self.mod(vec)
